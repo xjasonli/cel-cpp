@@ -55,3 +55,12 @@ dyn, but a later type value cannot repair an earlier contradiction.
 
 The tests combine checker calls, registration in both orders, direct and
 lazy dispatch, and preflight compared with a content check that bypasses it.
+
+## Declaration validation in the extended build
+
+Direct construction and checker environment merges use the same test for a
+shared substitution of the argument types. Each declaration introduces its
+own scope, including variables in opaque metadata. An explicit wrapper
+can satisfy the constraints of its primitive and null in any argument
+position. A legacy null conversion alone does not prevent coexistence.
+Keep this test independent of registry insertion and value matching.

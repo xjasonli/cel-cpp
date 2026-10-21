@@ -21,9 +21,10 @@
 #include "absl/status/status.h"
 #include "common/constant.h"
 #include "common/type.h"
+#include "google/protobuf/arena.h"
+#include "google/protobuf/descriptor.pb.h"
 #include "internal/testing.h"
 #include "internal/testing_descriptor_pool.h"
-#include "google/protobuf/arena.h"
 
 namespace cel {
 namespace {
@@ -241,7 +242,6 @@ TEST(FunctionDecl, OverloadId) {
               IntType{},
               OpaqueType(&arena, "bar",
                          {FunctionType(&arena, TypeParamType("D"), {})})),
-          MakeOverloadDecl(IntType{}, AnyType{}),
           MakeOverloadDecl(IntType{}, DurationType{}),
           MakeOverloadDecl(IntType{}, TimestampType{}),
           MakeOverloadDecl(IntType{}, IntWrapperType{}),
@@ -260,7 +260,6 @@ TEST(FunctionDecl, OverloadId) {
                   Property(&OverloadDecl::id, "hello(list<~A>)"),
                   Property(&OverloadDecl::id, "hello(map<~B,~C>)"),
                   Property(&OverloadDecl::id, "hello(bar<function<~D>>)"),
-                  Property(&OverloadDecl::id, "hello(any)"),
                   Property(&OverloadDecl::id, "hello(duration)"),
                   Property(&OverloadDecl::id, "hello(timestamp)"),
                   Property(&OverloadDecl::id, "hello(int_wrapper)"),
@@ -269,6 +268,228 @@ TEST(FunctionDecl, OverloadId) {
                   Property(&OverloadDecl::id, "string.hello()"),
                   Property(&OverloadDecl::id, "string.hello(list<bool>)"),
                   Property(&OverloadDecl::id, "string.hello(bool,dyn)")));
+}
+
+TEST(FunctionDecl, AnyOverloadId) {
+  ASSERT_OK_AND_ASSIGN(
+      auto decl,
+      MakeFunctionDecl("hello", MakeOverloadDecl(IntType{}, AnyType{})));
+  ASSERT_EQ(decl.overloads().size(), 1);
+  EXPECT_EQ(decl.overloads()[0].id(), "hello(any)");
+}
+
+TEST(FunctionDecl, GenericSignatureCollisions) {
+  google::protobuf::Arena arena;
+  const Type a = TypeParamType("A"), b = TypeParamType("B");
+  const auto type = [&](Type t) -> Type { return TypeType(&arena, t); };
+  const auto map = [&](Type k, Type v) -> Type {
+    return MapType(&arena, k, v);
+  };
+  const auto list = [&](Type t) -> Type { return ListType(&arena, t); };
+  const auto opt = [&](Type t) -> Type { return OptionalType(&arena, t); };
+  const auto tag = [&](Type t) -> Type {
+    return OpaqueType(&arena, "Tag", {t});
+  };
+  const Type fn_int = FunctionType(&arena, IntType(), {IntType()});
+  const Type fn_str = FunctionType(&arena, StringType(), {StringType()});
+  const Type fn_a = FunctionType(&arena, a, {a});
+  const Type fn_b = FunctionType(&arena, b, {b});
+  const auto* proto = google::protobuf::FieldDescriptorProto::descriptor();
+  struct Case {
+    const char* name;
+    std::vector<Type> left;
+    std::vector<Type> right;
+    bool collision;
+  };
+  const std::vector<Case> cases = {
+      {"generic concrete", {a}, {IntType()}, true},
+      {"generic and dyn", {a, DynType()}, {list(IntType()), IntType()}, true},
+      {"parameter rename", {a, a}, {b, b}, true},
+      {"repeated parameter", {a, a}, {IntType(), IntType()}, true},
+      {"disjoint repeated parameter", {a, a}, {IntType(), StringType()}, false},
+      {"separate parameter scopes", {a, IntType()}, {StringType(), a}, true},
+      {"occurs check", {a, list(a)}, {list(b), b}, false},
+      {"list parameter", {list(a)}, {list(IntType())}, true},
+      {"map parameter",
+       {MapType(&arena, a, b)},
+       {MapType(&arena, StringType(), IntType())},
+       true},
+      {"optional parameter", {opt(a)}, {opt(IntType())}, true},
+      {"disjoint optional constraint",
+       {a, opt(a)},
+       {IntType(), opt(StringType())},
+       false},
+      {"distinct element types",
+       {list(IntType())},
+       {list(StringType())},
+       false},
+      {"opaque parameter", {tag(a)}, {tag(IntType())}, true},
+      {"distinct opaque names",
+       {tag(a)},
+       {OpaqueType(&arena, "OtherTag", {IntType()})},
+       false},
+      {"opaque function metadata", {tag(fn_int)}, {tag(fn_str)}, false},
+      {"opaque zero-arity function metadata",
+       {tag(FunctionType(&arena, IntType(), {}))},
+       {tag(FunctionType(&arena, StringType(), {}))},
+       false},
+      {"opaque function parameter rename", {tag(fn_a)}, {tag(fn_b)}, true},
+      {"opaque function occurs check", {a, tag(fn_a)}, {tag(fn_b), b}, false},
+      {"opaque function constraint",
+       {tag(fn_a), a},
+       {tag(fn_int), StringType()},
+       false},
+      {"opaque function shared variable",
+       {tag(fn_a), a},
+       {tag(fn_int), IntType()},
+       true},
+      {"opaque function arity",
+       {tag(fn_int)},
+       {tag(FunctionType(&arena, IntType(), {IntType(), IntType()}))},
+       false},
+      {"opaque enum names",
+       {tag(EnumType(proto->FindEnumTypeByName("Type")))},
+       {tag(EnumType(proto->FindEnumTypeByName("Label")))},
+       false},
+      {"any", {AnyType()}, {IntType()}, true},
+      {"independent dynamic arguments",
+       {DynType(), DynType()},
+       {IntType(), StringType()},
+       true},
+      {"independent any arguments",
+       {AnyType(), AnyType()},
+       {IntType(), StringType()},
+       true},
+      {"nested any", {list(AnyType())}, {list(IntType())}, true},
+      {"generic wrapper", {a, a}, {IntType(), IntWrapperType()}, true},
+      {"generic wrapper null", {a, a}, {NullType(), IntWrapperType()}, true},
+      {"incompatible generic wrapper",
+       {a, a},
+       {StringType(), IntWrapperType()},
+       false},
+      {"represented wrapper",
+       {type(map(a, IntType()))},
+       {type(map(b, IntWrapperType()))},
+       true},
+      {"incompatible represented wrapper",
+       {type(map(a, StringType()))},
+       {type(map(b, IntWrapperType()))},
+       false},
+      {"literal null cannot be primitive",
+       {type(map(StringType(), a)), a},
+       {type(map(b, NullType())), IntType()},
+       false},
+      {"nullable opaque cannot be primitive",
+       {type(a), a},
+       {type(tag(b)), IntType()},
+       false},
+      {"nullable opaque and duration",
+       {type(a), a},
+       {type(tag(b)), DurationType()},
+       false},
+      {"represented opaque names share null",
+       {type(tag(a))},
+       {type(OpaqueType(&arena, "OtherTag", {b}))},
+       false},
+      {"opaque parameter rename wrapper",
+       {tag(map(a, IntType()))},
+       {tag(map(b, IntWrapperType()))},
+       true},
+      {"opaque parameter rename incompatible",
+       {tag(map(a, IntType()))},
+       {tag(map(b, StringWrapperType()))},
+       false},
+      {"represented names with disjoint siblings",
+       {type(map(IntType(), tag(a)))},
+       {type(map(StringType(), OpaqueType(&arena, "OtherTag", {b})))},
+       false},
+      {"late aggregate cannot repair arguments",
+       {a, a, list(type(a))},
+       {IntType(), StringType(), list(type(b))},
+       false},
+      {"nested concrete type",
+       {type(map(a, type(IntType())))},
+       {type(map(b, type(list(b))))},
+       true},
+      {"nested nullable",
+       {a, a},
+       {list(DurationType()), list(NullType())},
+       false},
+      {"disjoint represented parameter",
+       {type(a), a},
+       {type(list(b)), IntType()},
+       false},
+      {"represented enum",
+       {type(map(a, IntType()))},
+       {type(map(b, EnumType(proto->FindEnumTypeByName("Type"))))},
+       true},
+      {"early type binding",
+       {type(a), a, a},
+       {type(b), IntType(), NullType()},
+       true},
+      {"preserve open type parameter veto",
+       {type(a), a, a},
+       {type(b), IntType(), StringType()},
+       true},
+      {"preserve bare type veto",
+       {type(a), a, a},
+       {TypeType(), IntType(), StringType()},
+       true},
+      {"open type cannot erase peer constraints",
+       {IntType(), a, type(a), StringType()},
+       {b, b, type(TypeParamType("K")), b},
+       false},
+      {"late type binding",
+       {a, a, type(a)},
+       {IntType(), NullType(), type(b)},
+       false},
+      {"ordinary primitive and null", {a, a}, {IntType(), NullType()}, false},
+      {"explicit wrapper last",
+       {a, a, a},
+       {IntType(), NullType(), IntWrapperType()},
+       true},
+      {"wrong wrapper last",
+       {a, a, a},
+       {IntType(), NullType(), StringWrapperType()},
+       false},
+      {"unrelated wrapper",
+       {a, a, b},
+       {IntType(), NullType(), IntWrapperType()},
+       false},
+      {"legacy null only", {a, a}, {DurationType(), NullType()}, false},
+      {"opaque null only",
+       {tag(a), a},
+       {tag(DurationType()), NullType()},
+       false},
+      {"opaque wrapper",
+       {a, a, tag(a)},
+       {IntType(), NullType(), tag(IntWrapperType())},
+       true},
+      {"wrapper primitive", {IntWrapperType()}, {IntType()}, true},
+      {"wrapper null", {IntWrapperType()}, {NullType()}, true},
+      {"nested wrapper", {list(IntWrapperType())}, {list(IntType())}, true},
+  };
+  for (const auto& test : cases) {
+    for (bool reverse : {false, true}) {
+      SCOPED_TRACE(test.name);
+      SCOPED_TRACE(reverse);
+      FunctionDecl decl;
+      decl.set_name("f");
+      auto left = MakeOverloadDecl("left", BoolType());
+      left.mutable_args() = reverse ? test.right : test.left;
+      auto right = MakeOverloadDecl("right", StringType());
+      right.mutable_args() = reverse ? test.left : test.right;
+      ASSERT_TRUE(decl.AddOverload(left).ok());
+      const auto status = decl.AddOverload(right);
+      if (test.collision) {
+        EXPECT_THAT(status, StatusIs(absl::StatusCode::kInvalidArgument));
+        EXPECT_EQ(decl.overloads().size(), 1);
+      } else {
+        EXPECT_TRUE(status.ok()) << status;
+        EXPECT_EQ(decl.overloads().size(), 2);
+      }
+    }
+  }
 }
 
 using common_internal::TypeIsAssignable;

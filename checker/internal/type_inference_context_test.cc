@@ -2233,12 +2233,14 @@ TEST(TypeInferenceContextTest,
                                /*max_type_complexity=*/4);
   // 4 nodes.
   Type list_of_int = NestedListType(&arena, 3, IntType());
+  // The second parameters keep the signatures disjoint. Passing dyn there
+  // still makes both overloads applicable to the call below.
   ASSERT_OK_AND_ASSIGN(
       FunctionDecl decl,
       MakeFunctionDecl(
           "f",
           MakeOverloadDecl("f_generic", ListType(&arena, TypeParamType("A")),
-                           TypeParamType("A"), DynType()),
+                           TypeParamType("A"), StringType()),
           MakeOverloadDecl("f_specific", IntType(), list_of_int, IntType())));
   Type arg = context.InstantiateTypeParams(TypeParamType("X"));
 

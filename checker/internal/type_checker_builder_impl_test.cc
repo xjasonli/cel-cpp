@@ -39,9 +39,10 @@
 #include "common/decl.h"
 #include "common/type.h"
 #include "common/type_introspector.h"
+#include "google/protobuf/arena.h"
+#include "google/protobuf/descriptor.pb.h"
 #include "internal/testing.h"
 #include "internal/testing_descriptor_pool.h"
-#include "google/protobuf/arena.h"
 
 namespace cel::checker_internal {
 namespace {
@@ -2088,6 +2089,492 @@ TEST(TypeCheckerBuilderImplTest, ExpressionContainerGetterAndToBuilder) {
             "google.protobuf.Timestamp");
   EXPECT_EQ(ext_builder->expression_container().FindAlias("SpecMsg"),
             "cel.expr.conformance.proto3.TestAllTypes");
+}
+
+TEST(TypeCheckerBuilderImplTest, TypeValueCollisionsAgreeWithCheckedCalls) {
+  google::protobuf::Arena arena;
+  const Type a = TypeParamType("A");
+  const Type list_a = ListType(&arena, a);
+  const Type list_int = ListType(&arena, IntType());
+  for (bool nested : {false, true}) {
+    SCOPED_TRACE(nested);
+    const auto arg = [&](Type t) -> Type {
+      const Type value = TypeType(&arena, t);
+      if (nested) return OpaqueType(&arena, "Tag", {value});
+      return value;
+    };
+    const auto generic = MakeOverloadDecl("generic", BoolType(), arg(a), a);
+    const auto disjoint =
+        MakeOverloadDecl("list_int", BoolType(), arg(list_a), IntType());
+    const auto overlapping =
+        MakeOverloadDecl("list_list", BoolType(), arg(list_a), list_int);
+    // The first signature requires the second argument to be a list whenever
+    // the type value describes a list. The second signature requires an int.
+    ASSERT_OK_AND_ASSIGN(auto both, MakeFunctionDecl("f", generic, disjoint));
+    TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                   {});
+    ASSERT_OK(builder.AddVariable(MakeVariableDecl("t", arg(list_int))));
+    ASSERT_OK(builder.AddFunction(both));
+    ASSERT_OK_AND_ASSIGN(auto checker, builder.Build());
+    const auto check = [](const TypeChecker& checker,
+                          absl::string_view expression, absl::string_view id) {
+      ASSERT_OK_AND_ASSIGN(auto ast, MakeTestParsedAst(expression));
+      ASSERT_OK_AND_ASSIGN(auto result, checker.Check(std::move(ast)));
+      ASSERT_TRUE(result.IsValid()) << result.FormatError();
+      const auto* ref =
+          result.GetAst()->GetReference(result.GetAst()->root_expr().id());
+      ASSERT_NE(ref, nullptr);
+      EXPECT_THAT(ref->overload_id(), testing::ElementsAre(id));
+    };
+    check(*checker, "f(t, 1)", "list_int");
+    check(*checker, "f(t, [1])", "generic");
+
+    // Independently verify a call accepted by both colliding declarations.
+    ASSERT_OK_AND_ASSIGN(auto extra, MakeFunctionDecl("f", overlapping));
+    TypeCheckerBuilderImpl other(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+    ASSERT_OK(other.AddVariable(MakeVariableDecl("t", arg(list_int))));
+    ASSERT_OK(other.AddFunction(extra));
+    ASSERT_OK_AND_ASSIGN(auto second, other.Build());
+    check(*second, "f(t, [1])", "list_list");
+    auto extended = checker->ToBuilder();
+    ASSERT_OK(extended->MergeFunction(extra));
+    EXPECT_THAT(extended->Build(),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         testing::HasSubstr("overload signature collision")));
+    EXPECT_THAT(MakeFunctionDecl("f", overlapping, generic),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+}
+
+TEST(TypeCheckerBuilderImplTest, SharedCallsAndDeclarationCollisions) {
+  google::protobuf::Arena arena;
+  const Type a = TypeParamType("A"), i = IntType(), s = StringType();
+  const Type w = IntWrapperType(), n = NullType();
+  const Type e = EnumType(
+      google::protobuf::FieldDescriptorProto::descriptor()->FindEnumTypeByName(
+          "Type"));
+  const auto type = [&](Type t) -> Type { return TypeType(&arena, t); };
+  const auto tag = [&](Type t) -> Type {
+    return OpaqueType(&arena, "Tag", {t});
+  };
+  const auto map = [&](Type k, Type v) -> Type {
+    return MapType(&arena, k, v);
+  };
+  const auto list = [&](Type t) -> Type { return ListType(&arena, t); };
+  const auto opt = [&](Type t) -> Type { return OptionalType(&arena, t); };
+  struct Case {
+    const char* name;
+    std::vector<Type> left, right, arguments;
+    bool legacy_null_only = false;
+  };
+  for (const Type b : {TypeParamType("A"), TypeParamType("B")}) {
+    SCOPED_TRACE(b.name());
+    for (const auto& test : std::vector<Case>{
+             {"capture type values",
+              {a, a},
+              {type(list(b)), type(map(s, b))},
+              {type(list(i)), type(map(s, i))}},
+             {"earlier type value",
+              {a, a, type(a)},
+              {type(TypeParamType("K")), b, b},
+              {type(i), type(i), type(type(i))}},
+             {"nullable parameter",
+              {type(a), a},
+              {type(tag(b)), DurationType()},
+              {type(n), DurationType()},
+              /*legacy_null_only=*/true},
+             {"nullable wrapper component",
+              {type(map(s, a)), a},
+              {type(map(b, w)), DurationType()},
+              {type(map(s, n)), DurationType()},
+              /*legacy_null_only=*/true},
+             {"nested concrete and open",
+              {type(map(a, type(i)))},
+              {type(map(b, type(list(b))))},
+              {type(map(s, type(list(s))))}},
+             {"common null in represented signatures",
+              {type(tag(a))},
+              {type(OpaqueType(&arena, "OtherTag", {b}))},
+              {type(n)},
+              /*legacy_null_only=*/true},
+             {"nullable siblings",
+              {type(map(a, DurationType()))},
+              {type(map(b, TimestampType()))},
+              {type(map(s, n))},
+              /*legacy_null_only=*/true},
+             {"wrapper siblings",
+              {type(map(a, w))},
+              {type(map(b, StringWrapperType()))},
+              {type(map(s, n))},
+              /*legacy_null_only=*/true},
+             {"aggregate binding",
+              {list(type(a)), a, a},
+              {list(type(b)), i, s},
+              {list(type(DynType())), i, s}},
+             {"joined shapes",
+              {list(type(list(a)))},
+              {list(type(map(s, b)))},
+              {list(type(DynType()))}},
+             {"opaque wrapper rename",
+              {tag(map(a, i))},
+              {tag(map(b, w))},
+              {tag(map(s, i))}},
+             {"opaque nullable parameter",
+              {tag(a), a},
+              {tag(DurationType()), n},
+              {tag(DurationType()), n},
+              /*legacy_null_only=*/true},
+             {"container nullable",
+              {a, a},
+              {list(DurationType()), list(n)},
+              {list(DurationType()), list(n)},
+              /*legacy_null_only=*/true},
+             {"wrapper",
+              {type(map(a, i))},
+              {type(map(b, w))},
+              {type(map(s, i))}},
+             {"enum", {type(map(a, i))}, {type(map(b, e))}, {type(map(s, i))}},
+             {"nested",
+              {tag(type(map(a, i)))},
+              {tag(type(map(b, w)))},
+              {tag(type(map(s, i)))}},
+             {"nested null and wrapper",
+              {tag(type(map(a, n)))},
+              {tag(type(map(b, w)))},
+              {tag(type(map(s, n)))}},
+             {"nullable",
+              {type(map(a, DurationType()))},
+              {type(map(b, n))},
+              {type(map(s, n))},
+              /*legacy_null_only=*/true},
+             {"optional and null",
+              {type(a), a},
+              {type(opt(b)), n},
+              {type(opt(i)), n},
+              /*legacy_null_only=*/true},
+             {"opaque and null",
+              {type(a), a},
+              {type(tag(b)), n},
+              {type(tag(i)), n},
+              /*legacy_null_only=*/true},
+             {"wrapper binding",
+              {type(a), a, a},
+              {type(b), i, n},
+              {type(w), i, n}},
+             {"represented opaque binding",
+              {type(a), a, a},
+              {type(b), tag(i), tag(w)},
+              {type(tag(i)), tag(i), tag(w)}},
+             {"repeated nullable",
+              {a, a},
+              {DurationType(), n},
+              {DurationType(), n},
+              /*legacy_null_only=*/true},
+             {"repeated parameter", {a, a}, {i, w}, {i, i}},
+             {"repeated list", {a, a}, {list(i), list(w)}, {list(i), list(i)}},
+             {"map wrapper", {map(a, i)}, {map(b, w)}, {map(s, i)}},
+         }) {
+      SCOPED_TRACE(test.name);
+      auto left = MakeOverloadDecl("left", BoolType());
+      auto right = MakeOverloadDecl("right", BoolType());
+      left.mutable_args() = test.left;
+      right.mutable_args() = test.right;
+      for (bool reverse : {false, true}) {
+        SCOPED_TRACE(reverse);
+        const auto& first = reverse ? right : left;
+        const auto& second = reverse ? left : right;
+        // Each single declaration accepts this call with legacy null
+        // assignment. Only a direct intersection prevents coexistence.
+        TypeCheckerBuilderImpl builder(
+            internal::GetSharedTestingDescriptorPool(), {});
+        ASSERT_OK(
+            builder.AddVariable(MakeVariableDecl("x", test.arguments[0])));
+        if (test.arguments.size() >= 2) {
+          ASSERT_OK(
+              builder.AddVariable(MakeVariableDecl("y", test.arguments[1])));
+        }
+        if (test.arguments.size() == 3) {
+          ASSERT_OK(
+              builder.AddVariable(MakeVariableDecl("z", test.arguments[2])));
+        }
+        ASSERT_OK_AND_ASSIGN(auto decl, MakeFunctionDecl("f", first));
+        ASSERT_OK(builder.AddFunction(decl));
+        ASSERT_OK_AND_ASSIGN(auto checker, builder.Build());
+        ASSERT_OK_AND_ASSIGN(
+            auto ast,
+            MakeTestParsedAst(test.arguments.size() == 3   ? "f(x, y, z)"
+                              : test.arguments.size() == 2 ? "f(x, y)"
+                                                           : "f(x)"));
+        ASSERT_OK_AND_ASSIGN(auto checked, checker->Check(std::move(ast)));
+        ASSERT_TRUE(checked.IsValid()) << checked.FormatError();
+        const auto* ref =
+            checked.GetAst()->GetReference(checked.GetAst()->root_expr().id());
+        ASSERT_NE(ref, nullptr);
+        EXPECT_THAT(ref->overload_id(), testing::ElementsAre(first.id()));
+
+        const auto collision =
+            StatusIs(absl::StatusCode::kInvalidArgument,
+                     testing::HasSubstr("overload signature collision"));
+        auto extension = checker->ToBuilder();
+        ASSERT_OK_AND_ASSIGN(auto extra, MakeFunctionDecl("f", second));
+        ASSERT_OK(extension->MergeFunction(extra));
+        if (test.legacy_null_only) {
+          EXPECT_THAT(MakeFunctionDecl("f", first, second), IsOk());
+          EXPECT_THAT(extension->Build(), IsOk());
+        } else {
+          EXPECT_THAT(MakeFunctionDecl("f", first, second), collision);
+          EXPECT_THAT(extension->Build(), collision);
+        }
+      }
+    }
+  }
+}
+
+TEST(TypeCheckerBuilderImplTest, NestedRepresentedWrapperWitness) {
+  google::protobuf::Arena arena;
+  const Type a = TypeParamType("A"), b = TypeParamType("B");
+  CheckerOptions options;
+  options.enable_legacy_null_assignment = false;
+  for (int kind = 0; kind < 4; ++kind) {
+    SCOPED_TRACE(kind);
+    auto payload = [&](Type t) -> Type {
+      if (kind == 0) return ListType(&arena, t);
+      if (kind == 1) return MapType(&arena, StringType(), t);
+      if (kind == 2) return OptionalType(&arena, t);
+      return OpaqueType(&arena, "Tag", {t});
+    };
+    auto type = [&](Type t) -> Type { return TypeType(&arena, payload(t)); };
+    auto left = MakeOverloadDecl("left", BoolType(), type(a), a, a);
+    auto right =
+        MakeOverloadDecl("right", BoolType(), type(b), IntType(), NullType());
+    for (bool reverse : {false, true}) {
+      const auto& first = reverse ? right : left;
+      const auto& second = reverse ? left : right;
+      TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                     options);
+      ASSERT_OK(
+          builder.AddVariable(MakeVariableDecl("x", type(IntWrapperType()))));
+      ASSERT_OK_AND_ASSIGN(auto one, MakeFunctionDecl("f", first));
+      ASSERT_OK(builder.AddFunction(one));
+      ASSERT_OK_AND_ASSIGN(auto checker, builder.Build());
+      ASSERT_OK_AND_ASSIGN(auto ast, MakeTestParsedAst("f(x, 1, null)"));
+      ASSERT_OK_AND_ASSIGN(auto checked, checker->Check(std::move(ast)));
+      ASSERT_TRUE(checked.IsValid()) << checked.FormatError();
+      const auto* ref =
+          checked.GetAst()->GetReference(checked.GetAst()->root_expr().id());
+      ASSERT_NE(ref, nullptr);
+      EXPECT_THAT(ref->overload_id(), testing::ElementsAre(first.id()));
+      const auto collision =
+          StatusIs(absl::StatusCode::kInvalidArgument,
+                   testing::HasSubstr("overload signature collision"));
+      EXPECT_THAT(MakeFunctionDecl("f", first, second), collision);
+      auto extension = checker->ToBuilder();
+      ASSERT_OK_AND_ASSIGN(auto two, MakeFunctionDecl("f", second));
+      ASSERT_OK(extension->MergeFunction(two));
+      EXPECT_THAT(extension->Build(), collision);
+    }
+    // Only the represented parameter can supply a wrapper. A later
+    // occurrence cannot undo previously conflicting constraints.
+    EXPECT_THAT(MakeFunctionDecl("f", left,
+                                 MakeOverloadDecl("other", BoolType(), type(b),
+                                                  IntType(), StringType())),
+                IsOk());
+    EXPECT_THAT(
+        MakeFunctionDecl(
+            "f", MakeOverloadDecl("l", BoolType(), a, a, type(a)),
+            MakeOverloadDecl("r", BoolType(), IntType(), NullType(), type(b))),
+        IsOk());
+    EXPECT_THAT(
+        MakeFunctionDecl("f", MakeOverloadDecl("l", BoolType(), type(a), b, b),
+                         right),
+        IsOk());
+  }
+}
+
+TEST(TypeCheckerBuilderImplTest, JoinedTypesKeepIndependentWrapperConstraints) {
+  google::protobuf::Arena arena;
+  const Type a = TypeParamType("A"), x = TypeParamType("X"),
+             y = TypeParamType("Y");
+  const Type aggregate =
+      ListType(&arena, TypeType(&arena, ListType(&arena, x)));
+  const Type other =
+      ListType(&arena, TypeType(&arena, MapType(&arena, StringType(), y)));
+  for (int pos = 0; pos < 4; ++pos) {
+    auto first = MakeOverloadDecl("first", BoolType(), a, a, a);
+    auto second = MakeOverloadDecl("second", BoolType(), IntType(), NullType(),
+                                   IntWrapperType());
+    auto& l = first.mutable_args();
+    auto& r = second.mutable_args();
+    l.insert(l.begin() + pos, aggregate);
+    r.insert(r.begin() + pos, other);
+    for (bool reverse : {false, true}) {
+      const auto& left = reverse ? second : first;
+      const auto& right = reverse ? first : second;
+      const auto collision =
+          StatusIs(absl::StatusCode::kInvalidArgument,
+                   testing::HasSubstr("overload signature collision"));
+      EXPECT_THAT(MakeFunctionDecl("f", left, right), collision);
+      TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                     {});
+      ASSERT_OK_AND_ASSIGN(auto one, MakeFunctionDecl("f", left));
+      ASSERT_OK_AND_ASSIGN(auto two, MakeFunctionDecl("f", right));
+      ASSERT_OK(builder.AddFunction(one));
+      ASSERT_OK(builder.MergeFunction(two));
+      EXPECT_THAT(builder.Build(), collision);
+    }
+  }
+}
+
+TEST(TypeCheckerBuilderImplTest, DisjointGenericsSurviveMergeInBothOrders) {
+  google::protobuf::Arena arena;
+  const Type a = TypeParamType("A"), i = IntType(), s = StringType();
+  const auto type = [&](Type t) -> Type { return TypeType(&arena, t); };
+  const auto map = [&](Type k, Type v) -> Type {
+    return MapType(&arena, k, v);
+  };
+  for (const Type b : {TypeParamType("A"), TypeParamType("B")}) {
+    const auto left = MakeOverloadDecl("left", i, type(map(a, i)), a);
+    const auto right = MakeOverloadDecl("right", i, type(map(b, s)), b);
+    for (bool reverse : {false, true}) {
+      TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                     {});
+      ASSERT_OK(builder.AddVariable(MakeVariableDecl("x", type(map(i, i)))));
+      ASSERT_OK(builder.AddVariable(MakeVariableDecl("y", type(map(i, s)))));
+      ASSERT_OK_AND_ASSIGN(auto first,
+                           MakeFunctionDecl("f", reverse ? right : left));
+      ASSERT_OK_AND_ASSIGN(auto second,
+                           MakeFunctionDecl("f", reverse ? left : right));
+      ASSERT_OK(builder.AddFunction(first));
+      ASSERT_OK(builder.MergeFunction(second));
+      ASSERT_OK_AND_ASSIGN(auto checker, builder.Build());
+      for (bool select_left : {false, true}) {
+        ASSERT_OK_AND_ASSIGN(
+            auto ast, MakeTestParsedAst(select_left ? "f(x,1)" : "f(y,1)"));
+        ASSERT_OK_AND_ASSIGN(auto checked, checker->Check(std::move(ast)));
+        ASSERT_TRUE(checked.IsValid()) << checked.FormatError();
+        const auto* ref =
+            checked.GetAst()->GetReference(checked.GetAst()->root_expr().id());
+        ASSERT_NE(ref, nullptr);
+        EXPECT_THAT(ref->overload_id(),
+                    testing::ElementsAre(select_left ? "left" : "right"));
+      }
+    }
+  }
+}
+
+TEST(TypeCheckerBuilderImplTest, GenericCollisionsAcrossDeclarations) {
+  for (bool library : {false, true}) {
+    for (bool clone : {false, true}) {
+      for (bool overlaps : {false, true}) {
+        SCOPED_TRACE(library);
+        SCOPED_TRACE(clone);
+        SCOPED_TRACE(overlaps);
+        std::unique_ptr<TypeCheckerBuilder> builder =
+            std::make_unique<TypeCheckerBuilderImpl>(
+                internal::GetSharedTestingDescriptorPool(), CheckerOptions{});
+        const Type a = TypeParamType("A");
+        ASSERT_OK_AND_ASSIGN(
+            auto generic,
+            MakeFunctionDecl("f",
+                             MakeOverloadDecl("generic", BoolType(), a, a)));
+        if (library) {
+          ASSERT_THAT(builder->AddLibrary({"test",
+                                           [generic](TypeCheckerBuilder& b) {
+                                             return b.AddFunction(generic);
+                                           }}),
+                      IsOk());
+        } else {
+          ASSERT_THAT(builder->AddFunction(generic), IsOk());
+        }
+        if (clone) {
+          ASSERT_OK_AND_ASSIGN(auto checker, builder->Build());
+          builder = checker->ToBuilder();
+        }
+        ASSERT_OK_AND_ASSIGN(
+            auto concrete,
+            MakeFunctionDecl(
+                "f", MakeOverloadDecl(
+                         "concrete", BoolType(), IntType(),
+                         overlaps ? Type(IntType()) : Type(StringType()))));
+        ASSERT_THAT(builder->MergeFunction(concrete), IsOk());
+        auto checker = builder->Build();
+        if (overlaps) {
+          EXPECT_THAT(checker, StatusIs(absl::StatusCode::kInvalidArgument));
+        } else {
+          EXPECT_THAT(checker, IsOk());
+        }
+      }
+    }
+  }
+}
+
+TEST(TypeCheckerBuilderImplTest, SubsetFiltersBeforeGenericCollisionCheck) {
+  for (bool keep_generic : {false, true}) {
+    SCOPED_TRACE(keep_generic);
+    TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                   {});
+    const Type a = TypeParamType("A");
+    ASSERT_OK_AND_ASSIGN(
+        auto generic,
+        MakeFunctionDecl("f", MakeOverloadDecl("generic", BoolType(), a, a)));
+    ASSERT_THAT(builder.AddLibrary({"test",
+                                    [generic](TypeCheckerBuilder& b) {
+                                      return b.AddFunction(generic);
+                                    }}),
+                IsOk());
+    TypeCheckerSubset subset;
+    subset.library_id = "test";
+    subset.should_include_overload = [keep_generic](absl::string_view,
+                                                    const OverloadDecl&) {
+      return keep_generic;
+    };
+    ASSERT_THAT(builder.AddLibrarySubset(std::move(subset)), IsOk());
+    ASSERT_OK_AND_ASSIGN(
+        auto concrete,
+        MakeFunctionDecl("f", MakeOverloadDecl("concrete", BoolType(),
+                                               IntType(), IntType())));
+    ASSERT_THAT(builder.MergeFunction(concrete), IsOk());
+    auto checker = builder.Build();
+    if (keep_generic) {
+      EXPECT_THAT(checker, StatusIs(absl::StatusCode::kInvalidArgument));
+    } else {
+      EXPECT_THAT(checker, IsOk());
+    }
+  }
+}
+
+TEST(TypeCheckerBuilderImplTest, DisjointGenericsResolveStaticAndDynamicCalls) {
+  TypeCheckerBuilderImpl builder(internal::GetSharedTestingDescriptorPool(),
+                                 {});
+  const Type a = TypeParamType("A");
+  ASSERT_OK_AND_ASSIGN(
+      auto decl,
+      MakeFunctionDecl(
+          "f", MakeOverloadDecl("generic", IntType(), a, a),
+          MakeOverloadDecl("mixed", IntType(), IntType(), StringType())));
+  ASSERT_THAT(builder.AddFunction(decl), IsOk());
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl("x", DynType())), IsOk());
+  ASSERT_THAT(builder.AddVariable(MakeVariableDecl("y", DynType())), IsOk());
+  ASSERT_OK_AND_ASSIGN(auto checker, builder.Build());
+  struct Case {
+    const char* expression;
+    std::vector<std::string> overloads;
+  };
+  for (const auto& test :
+       std::vector<Case>{{"f(1, 1)", {"generic"}},
+                         {"f(1, 's')", {"mixed"}},
+                         {"f(x, y)", {"generic", "mixed"}}}) {
+    SCOPED_TRACE(test.expression);
+    ASSERT_OK_AND_ASSIGN(auto ast, MakeTestParsedAst(test.expression));
+    ASSERT_OK_AND_ASSIGN(auto result, checker->Check(std::move(ast)));
+    ASSERT_TRUE(result.IsValid()) << result.FormatError();
+    const auto* reference =
+        result.GetAst()->GetReference(result.GetAst()->root_expr().id());
+    ASSERT_NE(reference, nullptr);
+    EXPECT_THAT(reference->overload_id(),
+                testing::UnorderedElementsAreArray(test.overloads));
+  }
 }
 
 }  // namespace

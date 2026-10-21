@@ -251,6 +251,11 @@ bool FunctionTypesOverlap(absl::Span<const Type> lhs,
                           absl::Span<const Type> rhs,
                           absl::Span<const Type> constraint);
 
+// A checker declaration may bind type parameters inside opaque metadata.
+// Registration keeps the existing literal metadata compatibility rules.
+bool FunctionDeclarationTypesOverlap(absl::Span<const Type> lhs,
+                                     absl::Span<const Type> rhs);
+
 // Declarations preserve atomic opaque metadata. The shallow, kind-derived query
 // carries no observed names or payload constraints.
 bool FunctionTypesMatchPreflight(absl::Span<const Type> implementation,

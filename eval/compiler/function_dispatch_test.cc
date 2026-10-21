@@ -27,6 +27,7 @@
 #include "base/attribute_matcher.h"
 #include "base/attribute_set.h"
 #include "checker/type_checker.h"
+#include "checker/type_checker_builder.h"
 #include "checker/type_checker_builder_factory.h"
 #include "common/ast.h"
 #include "common/ast_proto.h"
@@ -40,13 +41,19 @@
 #include "eval/public/activation.h"
 #include "eval/public/cel_expression.h"
 #include "eval/public/unknown_set.h"
+#include "google/protobuf/descriptor.h"
 #include "google/protobuf/descriptor.pb.h"
 #include "internal/status_macros.h"
 #include "internal/testing.h"
+#include "internal/testing_descriptor_pool.h"
 #include "parser/parser.h"
 #include "runtime/activation.h"
+#include "runtime/function_registry.h"
 #include "runtime/internal/function_matching_test_util.h"
 #include "runtime/internal/runtime_env_testing.h"
+#include "runtime/runtime.h"
+#include "runtime/runtime_builder.h"
+#include "runtime/runtime_builder_factory.h"
 
 namespace cel::runtime_internal {
 namespace {
@@ -1660,6 +1667,104 @@ TEST(FunctionDispatchTest,
                                         : MatchOutcome::kReject);
             }
         }
+}
+
+TEST(FunctionDispatchTest, CheckedEnumOverloadsRespectLazyGroupPriority) {
+  const auto pool = cel::internal::GetSharedTestingDescriptorPool();
+  const auto* nested = pool->FindEnumTypeByName(
+      "cel.expr.conformance.proto3.TestAllTypes.NestedEnum");
+  const auto* global =
+      pool->FindEnumTypeByName("cel.expr.conformance.proto3.GlobalEnum");
+  ASSERT_NE(nested, nullptr);
+  ASSERT_NE(global, nullptr);
+  google::protobuf::Arena arena;
+  const Type a = EnumType(nested), b = EnumType(global);
+  const OpaqueType tag_a(&arena, "Tag", {a}), tag_b(&arena, "Tag", {b});
+  const Value x = testing_internal::MakeOpaque(&arena, tag_a);
+  const Value y = testing_internal::MakeOpaque(&arena, tag_b);
+
+  struct Case {
+    const char* name;
+    Type first;
+    Type second;
+    Type argument_type;
+    Value value;
+    bool second_lazy;
+    std::optional<int> kind_result;
+    std::optional<int> typed_result;
+  };
+  // The checker normalizes enums to int, including inside Tag. At runtime
+  // bare enum descriptors reject integers, while Tag preserves enum names.
+  // A lazy candidate shadows the static group even if typed matching later
+  // rejects that candidate.
+  for (const auto& test : std::vector<Case>{
+           {"bare enum", a, b, a, IntValue(0), false, std::nullopt,
+            std::nullopt},
+           {"first static matches", tag_a, tag_b, tag_a, x, false, 11, 11},
+           {"second static matches", tag_a, tag_b, tag_b, y, false, 11, 22},
+           {"lazy matches", tag_a, tag_b, tag_b, y, true, 22, 22},
+           {"lazy shadows static", tag_a, tag_b, tag_a, x, true, 22,
+            std::nullopt},
+       }) {
+    SCOPED_TRACE(test.name);
+    ASSERT_OK_AND_ASSIGN(auto checker_builder, CreateTypeCheckerBuilder(pool));
+    ASSERT_OK(checker_builder->AddVariable(
+        MakeVariableDecl("x", test.argument_type)));
+    ASSERT_OK_AND_ASSIGN(
+        auto decl,
+        MakeFunctionDecl("choose",
+                         MakeOverloadDecl("first", IntType(), test.first),
+                         MakeOverloadDecl("second", IntType(), test.second)));
+    ASSERT_OK(checker_builder->AddFunction(decl));
+    ASSERT_OK_AND_ASSIGN(auto checker, checker_builder->Build());
+    ASSERT_OK_AND_ASSIGN(auto parsed,
+                         ::google::api::expr::parser::Parse("choose(x)"));
+    ASSERT_OK_AND_ASSIGN(auto ast, CreateAstFromParsedExpr(parsed));
+    ASSERT_OK_AND_ASSIGN(auto checked, checker->Check(std::move(ast)));
+    ASSERT_TRUE(checked.IsValid()) << checked.FormatError();
+    const Ast& checked_ast = *checked.GetAst();
+    const auto* ref = checked_ast.GetReference(checked_ast.root_expr().id());
+    ASSERT_NE(ref, nullptr);
+    ASSERT_THAT(ref->overload_id(), testing::ElementsAre("first", "second"));
+
+    for (bool typed : {false, true}) {
+      SCOPED_TRACE(typed);
+      int first_calls = 0, second_calls = 0;
+      RuntimeOptions options;
+      options.enable_type_level_overload = typed;
+      ASSERT_OK_AND_ASSIGN(auto builder, CreateRuntimeBuilder(pool, options));
+      auto& registry = builder.function_registry();
+      const FunctionDescriptor first("choose", "first", false, {test.first});
+      const FunctionDescriptor second("choose", "second", false, {test.second});
+      ASSERT_OK(
+          registry.Register(first, std::make_unique<Marker>(11, &first_calls)));
+      Activation activation;
+      auto impl = std::make_unique<Marker>(22, &second_calls);
+      if (test.second_lazy) {
+        ASSERT_OK(registry.RegisterLazyFunction(second));
+        ASSERT_TRUE(activation.InsertFunction(second, std::move(impl)));
+      } else {
+        ASSERT_OK(registry.Register(second, std::move(impl)));
+      }
+      activation.InsertOrAssignValue("x", test.value);
+      ASSERT_OK_AND_ASSIGN(auto runtime, std::move(builder).Build());
+      ASSERT_OK_AND_ASSIGN(
+          auto program,
+          runtime->CreateProgram(std::make_unique<Ast>(checked_ast)));
+      ASSERT_OK_AND_ASSIGN(auto result, program->Evaluate(&arena, activation));
+      const auto expected = typed ? test.typed_result : test.kind_result;
+      if (expected.has_value()) {
+        ASSERT_TRUE(result.IsInt()) << result.DebugString();
+        EXPECT_EQ(result.GetInt().NativeValue(), *expected);
+      } else {
+        ASSERT_TRUE(result.IsError()) << result.DebugString();
+        EXPECT_THAT(result.GetError().NativeValue().message(),
+                    testing::HasSubstr("No matching overload"));
+      }
+      EXPECT_EQ(first_calls, expected == 11 ? 1 : 0);
+      EXPECT_EQ(second_calls, expected == 22 ? 1 : 0);
+    }
+  }
 }
 
 TEST(FunctionDispatchTest, CheckedCandidateGroupsKeepTheirOriginalPriority) {

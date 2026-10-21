@@ -26,6 +26,7 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "common/function_descriptor.h"
 #include "common/signature.h"
 #include "common/type.h"
 #include "common/type_kind.h"
@@ -87,23 +88,12 @@ bool TypeIsAssignable(const Type& to, const Type& from) {
 namespace {
 
 bool SignaturesOverlap(const OverloadDecl& lhs, const OverloadDecl& rhs) {
-  if (lhs.member() != rhs.member()) {
-    return false;
-  }
-  const auto& lhs_args = lhs.args();
-  const auto& rhs_args = rhs.args();
-  const auto args_size = lhs_args.size();
-  if (args_size != rhs_args.size()) {
-    return false;
-  }
-  bool args_overlap = true;
-  for (size_t i = 0; i < args_size; ++i) {
-    args_overlap =
-        args_overlap &&
-        (common_internal::TypeIsAssignable(lhs_args[i], rhs_args[i]) ||
-         common_internal::TypeIsAssignable(rhs_args[i], lhs_args[i]));
-  }
-  return args_overlap;
+  // Check the entire signature once, with independent variable scopes.
+  // Pairwise TypeIsAssignable compares names literally and can make the
+  // result depend on the spelling of a parameter in the other overload.
+  return lhs.member() == rhs.member() &&
+         common_internal::FunctionDeclarationTypesOverlap(lhs.args(),
+                                                          rhs.args());
 }
 
 template <typename Overload>

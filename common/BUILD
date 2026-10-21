@@ -254,6 +254,7 @@ cc_library(
     hdrs = ["decl.h"],
     deps = [
         ":constant",
+        ":function_descriptor",
         ":signature",
         ":type",
         ":type_kind",
@@ -1044,6 +1045,7 @@ cc_test(
 cc_library(
     name = "function_descriptor",
     srcs = [
+        "function_declaration.cc",
         "function_descriptor.cc",
         "function_type_constraints.cc",
     ],

@@ -246,7 +246,8 @@ class SignatureIntersection final : private FunctionTypeGraph {
     }
     if (represented && type.IsEnum())
       return Add(IntType(), Form::kTerm, origin);
-    if ((!represented && (type.IsFunction() || type.IsEnum())) ||
+    // Retain concrete enum names and complete function signatures.
+    if ((type.IsEnum() && !type.GetEnum()) ||
         (type.IsFunction() && !type.GetFunction()) ||
         (type.IsStruct() && !type.GetStruct()) ||
         (type.IsOpaque() && !type.GetOpaque()))
@@ -450,7 +451,8 @@ class SignatureIntersection final : private FunctionTypeGraph {
     if (a.IsType()) return IntersectTypes(l, r);
     if (left.form == Form::kKind) return Link(l, r);
     if (right.form == Form::kKind) return Link(r, l);
-    if ((a.IsStruct() || a.IsOpaque()) && a.name() != b.name()) return false;
+    if ((a.IsStruct() || a.IsOpaque() || a.IsEnum()) && a.name() != b.name())
+      return false;
     const size_t count = left.children.size();
     if (count != right.children.size()) return false;
     for (size_t k = 0; k < count; ++k) {
